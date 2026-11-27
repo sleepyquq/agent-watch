@@ -1,0 +1,20 @@
+{
+  "name": "agent-watch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Capture video played by Microsoft Edge and sample timestamped frames for agents",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "bin": { "agent-watch": "./src/cli.js" },
+  "scripts": {
+    "setup": "node src/cli.js setup",
+    "mcp": "node src/cli.js mcp",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "fflate": "0.8.3",
+    "zod": "4.6.7"
+  }
+}
