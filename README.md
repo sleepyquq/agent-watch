@@ -53,11 +53,16 @@ Clients that support MCP stdio can connect to `agent-watch` through a local star
 
 ## Quick Start
 
-Once connected, give your agent the video URL along with your task.
+Agents choose among available tools. To make frame extraction the first step, name the `agent-watch` MCP in your request. Replace `<video-page-url>` with your link in the prompt below.
 
-> Preview this video first, find the segment that demonstrates the steps, and then pick an appropriate FPS to inspect it closely.
+```text
+Use the agent-watch MCP first to extract frames and analyze what happens on screen.
+Start with an overview, then choose a time range and FPS for a closer look. Cite the frame timestamps in your analysis.
+Use a browser to check page data such as likes or comments if the task calls for it.
+<video-page-url>
+```
 
-After reviewing the overview, the agent might select seconds 26 to 29 and sample frames at 15 FPS, then resample at another rate from the same captured media if needed.
+If you know the range, ask “Use the agent-watch MCP to extract frames from 26 to 29 seconds at 15 FPS.” The agent can sample the same captured media again at another FPS.
 
 If you prefer to try frame extraction from the command line first, run the following command and replace `<video-page-url>` with the target page URL.
 
