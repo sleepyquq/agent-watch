@@ -53,6 +53,22 @@ function mediaInput({ url, format }) {
   return ['-protocol_whitelist', 'http,tcp', '-f', format, '-i', url];
 }
 
+function selectedMediaInputs({ video, audio }) {
+  const separateAudio = audio && audio.asset !== video.asset;
+  const inputs = mediaInput(video.asset);
+  if (separateAudio) inputs.push(...mediaInput(audio.asset));
+  const maps = ['-map', '0:' + video.track.index];
+  if (audio) maps.push('-map', (separateAudio ? '1:' : '0:') + audio.track.index);
+  return [...inputs, ...maps];
+}
+
+export async function validateDecoding(capture, signal) {
+  await runMediaTool('ffmpeg', [
+    '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
+    ...selectedMediaInputs(capture), '-f', 'null', '-',
+  ], { signal });
+}
+
 const containers = { mp4: 'mp4', webm: 'webm', mkv: 'matroska' };
 const invalidFilename = /[<>:"/\\|?*\x00-\x1f]|[. ]$/;
 const windowsDevice = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
@@ -94,20 +110,14 @@ export async function saveVideo(capture, options, signal) {
   signal?.throwIfAborted();
   const { name, extension } = saveName(capture, options.filename);
   const outputDir = resolveOutputDirectory(options.output_dir);
+  if (!capture.decode_verified) await validateDecoding(capture, signal);
   await mkdir(outputDir, { recursive: true });
   const destination = join(outputDir, name);
   const stage = await mkdtemp(join(outputDir, '.saving-'));
   try {
     const staged = join(stage, name);
-    const { video, audio } = capture;
-    const separateAudio = audio && audio.asset !== video.asset;
-    const inputs = mediaInput(video.asset);
-    if (separateAudio) inputs.push(...mediaInput(audio.asset));
-    const maps = ['-map', '0:' + video.track.index];
-    if (audio) maps.push('-map', (separateAudio ? '1:' : '0:') + audio.track.index);
-
     await runMediaTool('ffmpeg', [
-      '-hide_banner', '-nostdin', '-loglevel', 'error', '-copyts', ...inputs, ...maps,
+      '-hide_banner', '-nostdin', '-loglevel', 'error', '-copyts', ...selectedMediaInputs(capture),
       '-c', 'copy', '-avoid_negative_ts', 'make_zero',
       ...(extension === 'mp4' ? ['-movflags', '+faststart'] : []),
       '-f', containers[extension], staged,
@@ -127,7 +137,7 @@ export async function saveVideo(capture, options, signal) {
     }
     return {
       path: destination, bytes: size, format: extension,
-      duration_seconds: capture.duration_seconds, has_audio: Boolean(audio),
+      duration_seconds: capture.duration_seconds, has_audio: Boolean(capture.audio),
     };
   } catch (error) {
     if (error.code === 'EEXIST') throw new Error('A file already exists at ' + destination + '. Choose another name.');

@@ -115,6 +115,11 @@ test('saves two memory tracks as a local video and keeps an existing file intact
     assert.deepEqual(await readdir(output), ['saved.mp4']);
     assert.deepEqual(await readFile(saved.path), bytes);
 
+    const bad = { ...media.add(Buffer.from('ftyp without any playable data')), format: 'mov' };
+    await assert.rejects(() => saveVideo({ ...capture, video: { ...video, asset: bad } },
+      { ...options, filename: 'corrupt.mp4' }), /ffmpeg exited with code/);
+    assert.deepEqual(await readdir(output), ['saved.mp4']);
+
     media.close();
     const checked = spawnSync(process.env.FFPROBE_PATH || 'ffprobe', [
       '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', saved.path,

@@ -2,7 +2,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { Edge } from './edge.js';
 import { ensureExtension, extensionVersion } from './extension.js';
 import { MemoryMedia } from './memory.js';
-import { coverageTolerance, frameCoverageFailures, inspectTracks, mediaFormat } from './ffmpeg.js';
+import { coverageTolerance, frameCoverageFailures, inspectTracks, mediaFormat, validateDecoding } from './ffmpeg.js';
 
 const stateKey = '__agentWatch';
 const downloadKey = '__agentWatchPayload';
@@ -17,10 +17,10 @@ export function videoUrl(input) {
   return url.href;
 }
 
-function douyinVideoId(input) {
+export function douyinVideoId(input) {
   const url = new URL(input);
   if (!/(^|\.)douyin\.com$/.test(url.hostname)) return null;
-  const id = url.searchParams.get('modal_id') || /^\/video\/(\d+)/.exec(url.pathname)?.[1];
+  const id = url.searchParams.get('modal_id') || /^\/video\/(\d+)\/?$/.exec(url.pathname)?.[1];
   return /^\d+$/.test(id || '') ? id : null;
 }
 
@@ -35,13 +35,16 @@ async function poll(read, until, milliseconds, signal, interval = 650) {
   return undefined;
 }
 
-function choosePlayer(key, requiredId) {
-  if (requiredId && !location.href.includes(requiredId)) return null;
+export function choosePlayer(key, requiredId) {
+  const scope = requiredId
+    ? `[data-e2e-vid="${requiredId}"], [data-aweme-id="${requiredId}"], [data-e2e="player-container"].video_${requiredId}`
+    : null;
   if (window[key]) return window[key].snapshot();
 
   const primary = [...document.querySelectorAll('video')]
     .filter(video => video.readyState >= 2 && video.videoWidth > 0 && Number.isFinite(video.duration) && video.duration > 0)
-    .filter(video => video.currentSrc.startsWith('blob:') || video.srcObject)
+    .filter(video => (!scope || video.closest(scope)) && (video.currentSrc.startsWith('blob:') || video.srcObject
+      || (requiredId && /^https?:\/\//.test(video.currentSrc))))
     .map(video => {
       const rect = video.getBoundingClientRect();
       const visibleWidth = Math.min(innerWidth, rect.right) - Math.max(0, rect.left);
@@ -74,7 +77,8 @@ function choosePlayer(key, requiredId) {
         peak_seconds: Math.max(state.peak_seconds, video.currentTime),
         completed: state.completed || (video.ended && video.currentTime >= video.duration - 0.25),
         encrypted: state.encrypted || Boolean(video.mediaKeys),
-        attached: video.isConnected,
+        attached: video.isConnected && (!scope || Boolean(video.closest(scope))),
+        direct_source: !video.srcObject && /^https?:\/\//.test(video.currentSrc) ? video.currentSrc : null,
         duration_seconds: video.duration,
         position_seconds: video.currentTime,
         buffered_ranges: Array.from({ length: video.buffered.length }, (_, i) =>
@@ -140,8 +144,8 @@ async function extensionInventory(url) {
   if (tab?.id === undefined) return [];
   const result = await chrome.runtime.sendMessage({ type: 'LIST', tabId: tab.id });
   return (result?.frames || []).filter(frame => frame.frameId === 0).flatMap(frame =>
-    frame.items.map(({ id, kind, type, size, saveable, truncated }) =>
-      ({ id, kind, type, size, saveable, truncated })));
+    frame.items.map(({ id, type, size, saveable, truncated, note }) =>
+      ({ id, type, size, saveable, truncated, note })));
 }
 
 function prepareBlob(id, key, limit) {
@@ -193,16 +197,48 @@ async function blobSlice(key, from, to) {
   return btoa(binary);
 }
 
-async function readBlob(edge, tab, id, limit, signal) {
-  const result = await edge.evaluate(tab, prepareBlob, [id, downloadKey, limit], signal);
-  if (!result?.size) throw new Error(result?.error || 'No data in captured track');
+async function prepareDirect(key, playerKey, source, limit) {
+  const player = window[playerKey]?.snapshot();
+  if (!player?.attached || player.encrypted || player.direct_source !== source) {
+    return { error: 'The requested player no longer exposes the selected media.' };
+  }
   try {
+    const response = await fetch(source, { signal: AbortSignal.timeout(40000) });
+    if (!response.ok || !response.body) return { error: 'The player media returned HTTP ' + response.status };
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      if (Number(response.headers.get('content-length')) > limit) {
+        return { error: 'The player media exceeded the available memory budget.' };
+      }
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limit) return { error: 'The player media exceeded the available memory budget.' };
+        chunks.push(value);
+      }
+      window[key] = new Blob(chunks);
+      return { size };
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  } catch {
+    return { error: 'The selected player media could not be fetched in Edge.' };
+  }
+}
+
+async function readBlob(edge, tab, prepare, args, signal, timeout) {
+  try {
+    const result = await edge.evaluate(tab, prepare, args, signal, timeout);
+    if (!result?.size) throw new Error(result?.error || 'No data in captured track');
     const buffer = Buffer.allocUnsafe(result.size);
     for (let offset = 0; offset < buffer.length; offset += chunkBytes) {
       const end = Math.min(offset + chunkBytes, buffer.length);
       const data = await edge.evaluate(tab, blobSlice, [downloadKey, offset, end], signal);
       if (!data || buffer.write(data, offset, end - offset, 'base64') !== end - offset) {
-        throw new Error('The extension returned an incomplete chunk');
+        throw new Error('The browser returned an incomplete media chunk');
       }
     }
     return buffer;
@@ -253,18 +289,27 @@ function coverageError(message, type, duration, choices, reasons, range) {
   });
 }
 
-async function collectTracks(edge, tab, popup, player, media, memoryLimit, { range, forSave, signal }) {
+async function collectTracks(edge, tab, popup, player, media, memoryLimit, { range, forSave, signal, id }) {
+  const duration = player.duration_seconds;
+  if (id && await edge.evaluate(tab, (width, height) =>
+    Array.from(document.querySelectorAll('video')).filter(video =>
+      video.videoWidth === width && video.videoHeight === height).length !== 1,
+  [player.width, player.height], signal)) {
+    throw coverageError('The extension tracks cannot be attributed to one player at this resolution.',
+      'video', duration, [], [], range);
+  }
   await edge.evaluate(popup, extensionInventory, [player.location], signal);
   await wait(550, undefined, { signal });
   const items = await edge.evaluate(popup, extensionInventory, [player.location], signal);
+  const playerLabel = `<video> ${player.width}×${player.height}`;
   const candidates = items.filter(item =>
     item.saveable && !item.truncated && item.size > 0
+    && (!id || item.note?.split(' · ')[0] === playerLabel)
     && (item.type.startsWith('video/') || (!range && item.type.startsWith('audio/'))))
     .sort((a, b) => b.size - a.size);
-  const duration = player.duration_seconds;
   if (!candidates.length) {
     const message = 'Blob Downloader did not capture a playable media track in this page.';
-    if (range) throw coverageError(message, 'video', duration, [], [], range);
+    if (range || forSave) throw coverageError(message, 'video', duration, [], [], range);
     throw new Error(message);
   }
   const collected = [];
@@ -280,7 +325,7 @@ async function collectTracks(edge, tab, popup, player, media, memoryLimit, { ran
     }
     let asset;
     try {
-      const buffer = await readBlob(edge, tab, item.id, available, signal);
+      const buffer = await readBlob(edge, tab, prepareBlob, [item.id, downloadKey, available], signal);
       const format = mediaFormat(buffer);
       if (!format) throw new Error('track is neither MP4 nor WebM');
       asset = { ...media.add(buffer), format };
@@ -296,6 +341,22 @@ async function collectTracks(edge, tab, popup, player, media, memoryLimit, { ran
     }
   }
 
+  return selectTracks(collected, player, { range, forSave, reasons,
+    hasAudio: player.has_audio || candidates.some(item => item.type.startsWith('audio/')) });
+}
+
+async function collectDirect(edge, tab, player, media, memoryLimit, { range, forSave, signal }) {
+  const buffer = await readBlob(edge, tab, prepareDirect,
+    [downloadKey, stateKey, player.direct_source, memoryLimit], signal, 45000);
+  const format = mediaFormat(buffer);
+  if (!format) throw new Error('The selected player media is neither MP4 nor WebM.');
+  const asset = { ...media.add(buffer), format };
+  const tracks = await inspectTracks(asset, signal, coverageTolerance(player.duration_seconds));
+  return selectTracks([{ asset, tracks }], player, { range, forSave, hasAudio: player.has_audio });
+}
+
+function selectTracks(collected, player, { range, forSave, reasons = [], hasAudio }) {
+  const duration = player.duration_seconds;
   const choices = collected.flatMap(({ asset, tracks }) => tracks.map(track => ({ asset, track })));
   const videoChoices = choices.filter(({ track }) => track.type === 'video')
     .map(choice => {
@@ -329,7 +390,7 @@ async function collectTracks(edge, tab, popup, player, media, memoryLimit, { ran
   const alignedAudio = fullVideo && !range
     ? audioChoices.filter(({ track }) => covers(track, duration, video.origin)) : [];
   const audio = alignedAudio.find(choice => choice.asset === video.asset) || alignedAudio[0];
-  const hasAudio = player.has_audio || audioChoices.length > 0 || candidates.some(item => item.type.startsWith('audio/'));
+  hasAudio ||= audioChoices.length > 0;
   if (forSave && hasAudio && !audio) {
     throw coverageError('The page had audio, but no captured audio track covered the full playback timeline.',
       'audio', duration, audioChoices.map(choice => ({ ...choice, origin: video.origin })), reasons);
@@ -367,21 +428,56 @@ export async function captureVideo(input, { signal, update = () => {}, range, fo
     await edge.navigate(popup, 'chrome-extension://' + installed.id + '/popup.html', clientSignal);
     const tab = await edge.tab(clientSignal);
     await edge.activate(tab.targetId, clientSignal);
-    await edge.navigate(tab, url, clientSignal);
-
     update({ phase: 'loading_player' });
-    const loaded = await poll(async () => {
-      try {
-        const page = await edge.evaluate(tab, () => document.visibilityState, [], clientSignal);
-        if (page === 'hidden') await edge.activate(tab.targetId, clientSignal);
-        return await edge.evaluate(tab, choosePlayer, [stateKey, id], clientSignal);
-      } catch {
-        clientSignal.throwIfAborted();
-        return null;
-      }
-    }, Boolean, 35000, clientSignal);
-    if (!loaded) throw new Error('No ready Blob or MediaSource video was found on the requested page in isolated Edge.');
+    const loadPlayer = async address => {
+      await edge.navigate(tab, address, clientSignal);
+      return poll(async () => {
+        try {
+          const page = await edge.evaluate(tab, () => document.visibilityState, [], clientSignal);
+          if (page === 'hidden') await edge.activate(tab.targetId, clientSignal);
+          return await edge.evaluate(tab, choosePlayer, [stateKey, id], clientSignal);
+        } catch {
+          clientSignal.throwIfAborted();
+          return null;
+        }
+      }, Boolean, 35000, clientSignal);
+    };
+    // Use the single-work player when a feed link identifies a specific work.
+    const detailUrl = id ? 'https://www.douyin.com/video/' + id : url;
+    let loaded = await loadPlayer(detailUrl);
+    if (!loaded && detailUrl !== url) loaded = await loadPlayer(url);
+    if (!loaded) throw new Error('No ready player for the requested video was found in isolated Edge.');
     if (loaded.encrypted) throw new Error('The player reported encrypted media.');
+
+    const checkRange = player => {
+      if (range && range.end_seconds > player.duration_seconds + 0.000001) {
+        throw new Error('end_seconds exceeds the video duration of ' + player.duration_seconds + ' seconds.');
+      }
+    };
+    const finish = async (player, tracks, visibleFallback = false) => {
+      if (forSave) {
+        update({ phase: 'validating_decode', duration_seconds: player.duration_seconds });
+        await validateDecoding(tracks, clientSignal);
+      }
+      completed = true;
+      return {
+        ...tracks,
+        decode_verified: forSave,
+        source_url: url, title: player.title, duration_seconds: player.duration_seconds,
+        timeline_origin_seconds: tracks.video.origin,
+        edge_version: edge.product, extension_version: extensionVersion,
+        visibility: player.visibility, used_headless_active_tab: visibleFallback,
+        close: () => media.close(),
+      };
+    };
+
+    if (loaded.direct_source) {
+      checkRange(loaded);
+      update({ phase: 'reading_player_media', duration_seconds: loaded.duration_seconds });
+      media = await MemoryMedia.open();
+      const tracks = await collectDirect(edge, tab, loaded, media, memoryLimit, { range, forSave, signal: clientSignal });
+      return await finish(loaded, tracks);
+    }
 
     await edge.evaluate(tab, startPlayer, [stateKey, true], clientSignal);
     const started = await poll(() => edge.evaluate(tab, readPlayer, [stateKey], clientSignal),
@@ -430,12 +526,10 @@ export async function captureVideo(input, { signal, update = () => {}, range, fo
       return state;
     };
     const collect = async state => {
-      if (range && range.end_seconds > state.duration_seconds + 0.000001) {
-        throw new Error('end_seconds exceeds the video duration of ' + state.duration_seconds + ' seconds.');
-      }
+      checkRange(state);
       update({ phase: 'validating_tracks', position_seconds: state.peak_seconds, duration_seconds: state.duration_seconds });
       media = await MemoryMedia.open();
-      return collectTracks(edge, tab, popup, state, media, memoryLimit, { range, forSave, signal: clientSignal });
+      return collectTracks(edge, tab, popup, state, media, memoryLimit, { range, forSave, signal: clientSignal, id });
     };
 
     let player = await waitForPlayback(state => reachedEnd(state) || bufferedThrough(state));
@@ -450,15 +544,7 @@ export async function captureVideo(input, { signal, update = () => {}, range, fo
       player = await waitForPlayback(reachedEnd);
       tracks = await collect(player);
     }
-    completed = true;
-    return {
-      ...tracks,
-      source_url: url, title: player.title, duration_seconds: player.duration_seconds,
-      timeline_origin_seconds: tracks.video.origin,
-      edge_version: edge.product, extension_version: extensionVersion,
-      visibility: player.visibility, used_headless_active_tab: visibleFallback,
-      close: () => media.close(),
-    };
+    return await finish(player, tracks, visibleFallback);
   } finally {
     if (!completed) media?.close();
     await edge.close().catch(error => process.stderr.write('Could not remove the isolated Edge profile: ' + error.message + '\n'));
